@@ -21,6 +21,18 @@ python benchmark.py prepare
 
 The default source locations are sibling directories: `../stellarLasers`, `../QuantumFirmware`, and `../openrepairhub`. Override a source if needed with `--source name=path`.
 
+## Desktop GUI
+
+For a visual workflow, launch the dependency-free Tkinter dashboard:
+
+```text
+python benchmark_gui.py
+```
+
+On Windows, `start_benchmark_gui.bat` can also be double-clicked. The dashboard discovers models from LM Studio, supports explicit multi-selecting models and missions, prepares copies, runs in a background thread, shows live turn telemetry, and saves the same JSON results as the CLI. After refreshing, the first model is selected; use Ctrl-click or the `ALL`/`NONE` buttons to choose the models to run.
+
+The run limits are real ceilings, not targets. `MAX TURNS / MISSION` limits the number of model/tool cycles for one repository task, while `MAX TOKENS / TURN` limits one LM Studio completion. The defaults are 16 turns and 2048 output tokens per turn. That is intentionally generous for these repository-navigation tasks: most successful runs should finish in roughly 5-10 turns, and each response is normally a compact JSON tool request. A model that spends a lot of reasoning tokens may need the full ceiling; increase it if the transcript ends mid-task. Your 35 GB model capacity affects whether a model fits and how fast it runs, but it does not change these API limits.
+
 ## Run
 
 Use the exact model ID shown by LM Studio. Run one model at a time for the clearest comparison:

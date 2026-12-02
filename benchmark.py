@@ -14,7 +14,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -377,7 +377,13 @@ def check_task(task: dict[str, Any], workspace: Path) -> dict[str, Any]:
     return {"passed": all(item["passed"] for item in checks), "checks": checks}
 
 
-def run_task(client: LMStudioClient, task: dict[str, Any], workspace: Path, max_turns: int) -> dict[str, Any]:
+def run_task(
+    client: LMStudioClient,
+    task: dict[str, Any],
+    workspace: Path,
+    max_turns: int,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     before = snapshot(workspace)
     messages: list[dict[str, str]] = [
         {
@@ -404,6 +410,8 @@ def run_task(client: LMStudioClient, task: dict[str, Any], workspace: Path, max_
                     total_usage[key] = total_usage.get(key, 0) + value
             parsed = extract_json(content)
             turns.append({"turn": turn_number, "response": content, "parsed": parsed})
+            if on_event:
+                on_event({"type": "turn", "turn": turn_number, "action": parsed.get("action") if parsed else None})
             if parsed is None:
                 messages.extend([
                     {"role": "assistant", "content": content},
@@ -440,6 +448,14 @@ def run_task(client: LMStudioClient, task: dict[str, Any], workspace: Path, max_
         "rubric": check_task(task, workspace),
         "turns": turns,
     }
+
+
+def save_results(api_base: str, results: list[dict[str, Any]]) -> Path:
+    RESULT_ROOT.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    output = RESULT_ROOT / f"benchmark_{stamp}.json"
+    output.write_text(json.dumps({"api_base": api_base, "results": results}, indent=2), encoding="utf-8")
+    return output
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -481,10 +497,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             result = run_task(client, task, workspace, args.max_turns)
             all_results.append(result)
             print(f"  rubric={'PASS' if result['rubric']['passed'] else 'FAIL'} turns={result['turns_used']} time={result['elapsed_seconds']}s")
-    RESULT_ROOT.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = RESULT_ROOT / f"benchmark_{stamp}.json"
-    output.write_text(json.dumps({"api_base": args.api_base, "results": all_results}, indent=2), encoding="utf-8")
+    output = save_results(args.api_base, all_results)
     print(f"Results: {output}")
     return 0
 
@@ -505,8 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser("run", help="Run benchmark tasks against one or more LM Studio models")
     run.add_argument("--model", action="append", help="Exact LM Studio model ID; repeatable")
     run.add_argument("--task", action="append", help="Task ID; repeatable (default: all tasks)")
-    run.add_argument("--max-turns", type=int, default=12)
-    run.add_argument("--max-tokens", type=int, default=1400)
+    run.add_argument("--max-turns", type=int, default=16)
+    run.add_argument("--max-tokens", type=int, default=2048)
     run.add_argument("--source", action="append", default=[], help="Override source as NAME=PATH; repeatable")
     run.set_defaults(function=cmd_run)
     return parser
