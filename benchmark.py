@@ -705,10 +705,12 @@ def run_speed_test(
     repository_context: str | None = None,
     repository_label: str = "local repo",
     context_length: int | None = None,
+    case_ids: list[str] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Measure completion latency and token rate without judging the response."""
     tests: list[dict[str, Any]] = []
+    selected_cases = set(case_ids) if case_ids else None
     use_native = context_length is not None
     native_fallback_reason: str | None = None
     warmup_started = time.perf_counter()
@@ -727,36 +729,50 @@ def run_speed_test(
         client.complete(warmup_messages, structured=False)
     warmup_elapsed_seconds = time.perf_counter() - warmup_started
     for case in speed_test_cases(repository_context, repository_label):
-        started = time.perf_counter()
-        started_at = datetime.now(timezone.utc).isoformat()
-        messages = [
-            {"role": "system", "content": "You are a latency test endpoint. Follow the output-length instruction exactly."},
-            {"role": "user", "content": case["prompt"]},
-        ]
-        delta_callback = None
-        delta_seen = False
-        if on_event:
-            def receive_speed_delta(delta: str, case_id: str = case["id"]) -> None:
-                nonlocal delta_seen
-                delta_seen = True
-                on_event({"type": "speed_delta", "test_id": case_id, "content": delta})
+        if selected_cases is not None and case["id"] not in selected_cases:
+            continue
+        request_prompt = case["prompt"]
+        context_retry_count = 0
+        while True:
+            started = time.perf_counter()
+            started_at = datetime.now(timezone.utc).isoformat()
+            messages = [
+                {"role": "system", "content": "You are a latency test endpoint. Follow the output-length instruction exactly."},
+                {"role": "user", "content": request_prompt},
+            ]
+            delta_callback = None
+            delta_seen = False
+            if on_event:
+                def receive_speed_delta(delta: str, case_id: str = case["id"]) -> None:
+                    nonlocal delta_seen
+                    delta_seen = True
+                    on_event({"type": "speed_delta", "test_id": case_id, "content": delta})
 
-            delta_callback = receive_speed_delta
-        if use_native:
-            content, usage = client.native_complete(messages, context_length or DEFAULT_SHARED_CONTEXT_LENGTH, on_delta=delta_callback)
-        else:
-            content, usage = client.complete(messages, structured=False, on_delta=delta_callback)
+                delta_callback = receive_speed_delta
+            try:
+                if use_native:
+                    content, usage = client.native_complete(messages, context_length or DEFAULT_SHARED_CONTEXT_LENGTH, on_delta=delta_callback)
+                else:
+                    content, usage = client.complete(messages, structured=False, on_delta=delta_callback)
+                break
+            except BenchmarkError as error:
+                error_text = str(error).casefold()
+                can_trim = case["id"] == "repository" and use_native and context_retry_count < 3 and "context" in error_text and ("exceeds" in error_text or "available" in error_text)
+                if not can_trim:
+                    raise
+                context_retry_count += 1
+                request_prompt = request_prompt[: int(len(request_prompt) * 0.72)] + "\n[repository context trimmed to fit the requested context length]"
         elapsed_seconds = time.perf_counter() - started
         finished_at = datetime.now(timezone.utc).isoformat()
         reported_completion_tokens = usage.get("completion_tokens", 0)
         completion_tokens = reported_completion_tokens or max(1, round(len(content) / 4))
-        prompt_tokens = usage.get("prompt_tokens", 0) or max(1, round((len(case["prompt"]) + 80) / 4))
+        prompt_tokens = usage.get("prompt_tokens", 0) or max(1, round((len(request_prompt) + 80) / 4))
         generation_tokens_per_second = usage.get("native_tokens_per_second") or (completion_tokens / elapsed_seconds if elapsed_seconds else 0)
         result = {
             "id": case["id"],
             "label": case["label"],
-            "context_chars": case["context_chars"],
-            "context_tokens_estimate": max(1, round(case["context_chars"] / 4)),
+            "context_chars": len(request_prompt) if case["id"] == "repository" else case["context_chars"],
+            "context_tokens_estimate": max(1, round((len(request_prompt) if case["id"] == "repository" else case["context_chars"]) / 4)),
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "token_source": "reported" if reported_completion_tokens else "estimated",
@@ -767,6 +783,7 @@ def run_speed_test(
             "completion_tokens_per_second": round(float(generation_tokens_per_second), 2),
             "context_length_requested": context_length,
             "context_override_applied": use_native,
+            "context_retry_count": context_retry_count,
             "streamed": delta_seen,
             "started_at": started_at,
             "finished_at": finished_at,

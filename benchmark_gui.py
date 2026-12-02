@@ -11,7 +11,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 import benchmark as runner
@@ -46,7 +46,12 @@ class BenchmarkApp(tk.Tk):
         self.results: list[dict[str, Any]] = []
         self.quality_history: list[dict[str, Any]] = []
         self.speed_history: list[dict[str, Any]] = []
+        self.loaded_history_files: set[Path] = set()
+        self.displayed_history_files: set[Path] = set()
         self.row_details: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.table_records: list[tuple[str, dict[str, Any]]] = []
+        self.model_filter_vars: dict[str, tk.BooleanVar] = {}
+        self.total_time_filter_var = tk.BooleanVar(value=True)
         self.busy = False
         self.api_var = tk.StringVar(value=runner.DEFAULT_API_BASE)
         self.turns_var = tk.IntVar(value=16)
@@ -63,7 +68,6 @@ class BenchmarkApp(tk.Tk):
 
         self._configure_styles()
         self._build_layout()
-        self._load_saved_history()
         self._draw_chart()
         self.after(100, self._drain_events)
         self._refresh_models()
@@ -266,7 +270,7 @@ class BenchmarkApp(tk.Tk):
         result_tab.grid_rowconfigure(0, weight=1)
         result_tab.grid_columnconfigure(0, weight=1)
         chart_tab = tk.Frame(results_tabs, bg=COLORS["bg"])
-        chart_tab.grid_rowconfigure(1, weight=1)
+        chart_tab.grid_rowconfigure(2, weight=1)
         chart_tab.grid_columnconfigure(0, weight=1)
         results_tabs.add(result_tab, text="RESULTS TABLE")
         results_tabs.add(chart_tab, text="COMPARE MODELS")
@@ -275,7 +279,8 @@ class BenchmarkApp(tk.Tk):
         result_panel.grid(row=0, column=0, sticky="nswe")
         result_panel.grid_rowconfigure(2, weight=1)
         result_panel.grid_columnconfigure(0, weight=1)
-        self._button(result_panel, "OPEN FOLDER", self.open_results, COLORS["panel_2"], COLORS["cyan"], compact=True, outline=COLORS["border"]).grid(row=0, column=1, sticky="e")
+        self._button(result_panel, "LOAD DATA", self.load_data, COLORS["panel_2"], COLORS["cyan"], compact=True, outline=COLORS["border"]).grid(row=0, column=1, sticky="e")
+        self._button(result_panel, "OPEN FOLDER", self.open_results, COLORS["panel_2"], COLORS["cyan"], compact=True, outline=COLORS["border"]).grid(row=0, column=2, sticky="e", padx=(6, 0))
         columns = ("model", "task", "status", "time", "turns", "prompt", "generation", "detail")
         self.result_tree = ttk.Treeview(result_panel, columns=columns, show="headings", style="Arena.Treeview", selectmode="browse")
         headings = {"model": "MODEL", "task": "MISSION", "status": "TYPE", "time": "TIME", "turns": "TOKENS / TURNS", "prompt": "PROMPT TOK/S", "generation": "GEN TOK/S", "detail": "DETAIL"}
@@ -290,10 +295,36 @@ class BenchmarkApp(tk.Tk):
         self.result_tree.bind("<<TreeviewSelect>>", self._show_result_detail)
 
         self.detail_label = tk.Label(result_panel, textvariable=self.detail_var, bg=COLORS["panel"], fg=COLORS["muted"], anchor="w", font=("Consolas", 8))
-        self.detail_label.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(9, 0))
+        self.detail_label.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(9, 0))
+
+        filter_view = tk.Frame(chart_tab, bg=COLORS["panel"], highlightbackground=COLORS["border"], highlightthickness=1, height=100)
+        filter_view.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        filter_view.grid_propagate(False)
+        filter_view.grid_rowconfigure(0, weight=1)
+        filter_view.grid_columnconfigure(0, weight=1)
+        self.filter_canvas = tk.Canvas(filter_view, bg=COLORS["panel"], highlightthickness=0, bd=0, height=78)
+        self.filter_canvas.grid(row=0, column=0, sticky="ew")
+        filter_scroll = ttk.Scrollbar(filter_view, orient="horizontal", command=self.filter_canvas.xview)
+        filter_scroll.grid(row=1, column=0, sticky="ew")
+        self.filter_canvas.configure(xscrollcommand=filter_scroll.set)
+        filter_content = tk.Frame(self.filter_canvas, bg=COLORS["panel"], padx=12, pady=7)
+        self.filter_canvas.create_window((0, 0), window=filter_content, anchor="nw")
+        filter_content.bind("<Configure>", lambda _event: self.filter_canvas.configure(scrollregion=self.filter_canvas.bbox("all")))
+        filter_heading = tk.Frame(filter_content, bg=COLORS["panel"])
+        filter_heading.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        tk.Label(filter_heading, text="FILTERS", bg=COLORS["panel"], fg=COLORS["text"], font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Label(filter_heading, text="Scroll horizontally for all models", bg=COLORS["panel"], fg=COLORS["muted"], font=("Segoe UI", 8)).pack(side="left", padx=(10, 0))
+        self._time_filter_check = tk.Checkbutton(filter_heading, text="Total processing time bars", variable=self.total_time_filter_var, command=self._draw_chart, bg=COLORS["panel"], fg=COLORS["coral"], activebackground=COLORS["panel"], activeforeground=COLORS["coral"], selectcolor=COLORS["panel_2"], bd=0, highlightthickness=0, font=("Segoe UI", 8, "bold"))
+        self._time_filter_check.pack(side="right", padx=(10, 0))
+        self._button(filter_heading, "ALL MODELS", lambda: self._set_filter_group(self.model_filter_vars, True), COLORS["panel_2"], COLORS["cyan"], compact=True, outline=COLORS["border"]).pack(side="right", padx=(5, 0))
+        self._button(filter_heading, "NONE", lambda: self._set_filter_group(self.model_filter_vars, False), COLORS["panel_2"], COLORS["muted"], compact=True, outline=COLORS["border"]).pack(side="right")
+        tk.Label(filter_content, text="MODELS", bg=COLORS["panel"], fg=COLORS["cyan"], font=("Segoe UI", 8, "bold")).grid(row=1, column=0, sticky="nw", padx=(0, 8))
+        self.model_filter_frame = tk.Frame(filter_content, bg=COLORS["panel"])
+        self.model_filter_frame.grid(row=1, column=1, sticky="w")
+        self._refresh_filter_controls()
 
         chart_toolbar = tk.Frame(chart_tab, bg=COLORS["bg"], padx=4, pady=8)
-        chart_toolbar.grid(row=0, column=0, sticky="ew")
+        chart_toolbar.grid(row=1, column=0, sticky="ew")
         chart_toolbar.grid_columnconfigure(1, weight=1)
         tk.Label(chart_toolbar, text="COMPARE", bg=COLORS["bg"], fg=COLORS["text"], font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w")
         self.chart_metric_var = tk.StringVar(value="Quick throughput (prompt + generation)")
@@ -301,7 +332,10 @@ class BenchmarkApp(tk.Tk):
         self.chart_metric_combo.grid(row=0, column=2, sticky="e")
         self.chart_metric_combo.bind("<<ComboboxSelected>>", lambda _event: self._draw_chart())
         self.chart_canvas = tk.Canvas(chart_tab, bg=COLORS["ink"], highlightbackground=COLORS["border"], highlightthickness=1, bd=0)
-        self.chart_canvas.grid(row=1, column=0, sticky="nswe", padx=4, pady=(0, 4))
+        self.chart_canvas.grid(row=2, column=0, sticky="nswe", padx=4, pady=(0, 4))
+        chart_scroll = ttk.Scrollbar(chart_tab, orient="horizontal", command=self.chart_canvas.xview)
+        chart_scroll.grid(row=3, column=0, sticky="ew", padx=4)
+        self.chart_canvas.configure(xscrollcommand=chart_scroll.set)
         self.chart_canvas.bind("<Configure>", lambda _event: self._draw_chart())
         self._draw_chart()
 
@@ -392,11 +426,8 @@ class BenchmarkApp(tk.Tk):
             messagebox.showinfo("No missions selected", "Select at least one mission first.")
             return
         self.results.clear()
-        self.row_details.clear()
-        for item in self.result_tree.get_children():
-            self.result_tree.delete(item)
         self._clear_response_feed()
-        self.pass_count_var.set("0 / 0")
+        self._update_pass_metric()
         self._set_busy(True, "BENCHMARK IN FLIGHT")
         self.progress.start(12)
         self._log(f"Launching {len(models)} model(s) across {len(tasks)} mission(s).", "accent")
@@ -452,7 +483,8 @@ class BenchmarkApp(tk.Tk):
             context_length, context_meta = probe.shared_context_length(models)
             self.events.put(("log", (f"Shared context target: {context_length:,} tokens ({context_meta['source']}).", "accent")))
             self.events.put(("log", (f"Building text-only context from {repo_name}...", "accent")))
-            repository_context = runner.build_repository_context(workspace, max_chars=max(1_000, (context_length - 256) * 4))
+            repository_char_budget = max(1_000, int((context_length - 1_024) * 2.5))
+            repository_context = runner.build_repository_context(workspace, max_chars=repository_char_budget)
             self.events.put(("log", (f"Repository context ready: {len(repository_context):,} characters (~{len(repository_context) // 4:,} tokens).", "good")))
             for model in models:
                 self.events.put(("log", (f"Speed testing {model}...", "accent")))
@@ -522,21 +554,119 @@ class BenchmarkApp(tk.Tk):
         self.response_text.see("end")
         self.response_text.configure(state="disabled")
 
-    def _load_saved_history(self) -> None:
-        if not runner.RESULT_ROOT.exists():
+    def load_data(self) -> None:
+        runner.RESULT_ROOT.mkdir(parents=True, exist_ok=True)
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            title="Load benchmark result files",
+            initialdir=str(runner.RESULT_ROOT),
+            filetypes=[("Benchmark JSON", "benchmark_*.json speed_*.json"), ("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not paths:
             return
-        for path in sorted(runner.RESULT_ROOT.glob("benchmark_*.json")):
+        loaded_count = 0
+        displayed_count = 0
+        for raw_path in paths:
+            path = Path(raw_path).resolve()
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                self._log(f"Could not load {path.name}: {error}", "warn")
+                continue
+            if path not in self.loaded_history_files:
                 self.quality_history.extend(data.get("results", []))
-            except (OSError, json.JSONDecodeError):
-                continue
-        for path in sorted(runner.RESULT_ROOT.glob("speed_*.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
                 self.speed_history.extend(data.get("speed_tests", []))
-            except (OSError, json.JSONDecodeError):
+                self.loaded_history_files.add(path)
+                loaded_count += 1
+            if path not in self.displayed_history_files:
+                for result in data.get("results", []):
+                    self._insert_quality_row(result)
+                for result in data.get("speed_tests", []):
+                    self._insert_speed_rows(result)
+                self.displayed_history_files.add(path)
+                displayed_count += 1
+        self._update_pass_metric()
+        self._draw_chart()
+        self._log(f"Loaded {loaded_count} new file(s); displayed {displayed_count} file(s).", "good")
+
+    def _insert_quality_row(self, payload: dict[str, Any]) -> None:
+        self.table_records.append(("quality", payload))
+        self._refresh_filter_controls()
+        self._rebuild_results_table()
+
+    def _insert_speed_rows(self, payload: dict[str, Any]) -> None:
+        for test in payload.get("tests", []):
+            self.table_records.append(("speed", {"model": payload.get("model", "unknown"), "warmup_elapsed_seconds": payload.get("warmup_elapsed_seconds", "n/a"), **test}))
+        self._refresh_filter_controls()
+        self._rebuild_results_table()
+
+    def _refresh_filter_controls(self) -> None:
+        if not hasattr(self, "model_filter_frame"):
+            return
+        models = sorted({payload.get("model", "unknown") for _, payload in self.table_records} | {result.get("model", "unknown") for result in self.quality_history} | {result.get("model", "unknown") for result in self.speed_history})
+        old_models = {name: variable.get() for name, variable in self.model_filter_vars.items()}
+        for child in self.model_filter_frame.winfo_children():
+            child.destroy()
+        self.model_filter_vars = {}
+        if not models:
+            tk.Label(self.model_filter_frame, text="No model data loaded", bg=COLORS["panel"], fg=COLORS["muted"], font=("Segoe UI", 8)).grid(row=0, column=0, sticky="w")
+        for model in models:
+            variable = tk.BooleanVar(value=old_models.get(model, True))
+            self.model_filter_vars[model] = variable
+            label = model if len(model) <= 24 else "..." + model[-21:]
+            index = len(self.model_filter_vars) - 1
+            tk.Checkbutton(self.model_filter_frame, text=label, variable=variable, command=self._apply_filters, bg=COLORS["panel"], fg=COLORS["text"], activebackground=COLORS["panel"], activeforeground=COLORS["text"], selectcolor=COLORS["panel_2"], bd=0, highlightthickness=0, font=("Consolas", 8)).grid(row=0, column=index, sticky="w", padx=(0, 12))
+
+    def _model_visible(self, model: str) -> bool:
+        variable = self.model_filter_vars.get(model)
+        return variable is None or variable.get()
+
+    def _row_is_visible(self, kind: str, payload: dict[str, Any]) -> bool:
+        return self._model_visible(payload.get("model", "unknown"))
+
+    def _apply_filters(self) -> None:
+        self._rebuild_results_table()
+        self._draw_chart()
+
+    def _set_filter_group(self, variables: dict[str, tk.BooleanVar], value: bool) -> None:
+        for variable in variables.values():
+            variable.set(value)
+        self._apply_filters()
+
+    def _rebuild_results_table(self) -> None:
+        if not hasattr(self, "result_tree"):
+            return
+        for item in self.result_tree.get_children():
+            self.result_tree.delete(item)
+        self.row_details.clear()
+        for kind, payload in self.table_records:
+            if not self._row_is_visible(kind, payload):
                 continue
+            if kind == "quality":
+                self._render_quality_row(payload)
+            else:
+                self._render_speed_row(payload)
+
+    def _render_quality_row(self, payload: dict[str, Any]) -> None:
+        passed = payload.get("rubric", {}).get("passed", False)
+        status = "PASS" if passed else "MISS"
+        speed = payload.get("speed", {})
+        item = self.result_tree.insert("", "end", values=(payload.get("model", "unknown"), payload.get("task_id", "quality"), "QUALITY", f"{payload.get('elapsed_seconds', 0)}s", payload.get("turns_used", "n/a"), "n/a", speed.get("completion_tokens_per_second", "n/a"), f"{status} / {len(payload.get('changed_files', []))} files"))
+        self.row_details[item] = ("quality", payload)
+        if passed:
+            self.result_tree.item(item, tags=("pass",))
+        self.result_tree.tag_configure("pass", foreground=COLORS["lime"])
+
+    def _render_speed_row(self, payload: dict[str, Any]) -> None:
+        prompt_speed = payload.get("prompt_tokens_per_second")
+        generation_speed = payload.get("generation_tokens_per_second", payload.get("completion_tokens_per_second", "n/a"))
+        item = self.result_tree.insert("", "end", values=(payload.get("model", "unknown"), f"quick / {payload.get('label', payload.get('id', 'context'))}", "SPEED", f"{payload.get('elapsed_seconds', 0)}s", payload.get("completion_tokens", "n/a"), prompt_speed if prompt_speed is not None else "n/a", generation_speed, f"{payload.get('context_tokens_estimate', 'n/a')} ctx tok"))
+        self.row_details[item] = ("speed", payload)
+
+    def _update_pass_metric(self) -> None:
+        count = len(self.quality_history)
+        passed_count = sum(item.get("rubric", {}).get("passed", False) for item in self.quality_history)
+        self.pass_count_var.set(f"{passed_count} / {count}")
 
     def _draw_chart(self) -> None:
         if not hasattr(self, "chart_canvas"):
@@ -547,51 +677,73 @@ class BenchmarkApp(tk.Tk):
         quick = metric.startswith("Quick")
         if metric == "Quick throughput (prompt + generation)":
             for result in self.speed_history:
+                if not self._model_visible(result.get("model", "unknown")):
+                    continue
                 for test in result.get("tests", []):
                     model = result.get("model", "unknown")
                     group = test.get("label", test.get("id", "context"))
-                    pair = paired_samples.setdefault(group, {}).setdefault(model, {"prompt": [], "generation": []})
+                    pair = paired_samples.setdefault(group, {}).setdefault(model, {"prompt": [], "generation": [], "time": []})
                     prompt = test.get("prompt_tokens_per_second")
                     generation = test.get("generation_tokens_per_second", test.get("completion_tokens_per_second"))
+                    elapsed = test.get("elapsed_seconds")
                     if prompt is not None:
                         pair["prompt"].append(float(prompt))
                     if generation is not None:
                         pair["generation"].append(float(generation))
+                    if elapsed is not None:
+                        pair["time"].append(float(elapsed))
         elif metric == "Quality pass rate":
             for result in self.quality_history:
+                if not self._model_visible(result.get("model", "unknown")):
+                    continue
                 samples.setdefault("Quality tasks", {}).setdefault(result.get("model", "unknown"), []).append(100.0 if result.get("rubric", {}).get("passed") else 0.0)
         elif metric == "Quality generation tok/s":
             for result in self.quality_history:
+                if not self._model_visible(result.get("model", "unknown")):
+                    continue
                 speed = result.get("speed", {})
                 value = speed.get("completion_tokens_per_second")
                 if value is not None:
                     samples.setdefault("Quality tasks", {}).setdefault(result.get("model", "unknown"), []).append(float(value))
         elif metric == "Quality latency (sec)":
             for result in self.quality_history:
+                if not self._model_visible(result.get("model", "unknown")):
+                    continue
                 if result.get("elapsed_seconds") is not None:
                     samples.setdefault("Quality tasks", {}).setdefault(result.get("model", "unknown"), []).append(float(result["elapsed_seconds"]))
         elif metric == "Quick latency (sec)":
             for result in self.speed_history:
+                if not self._model_visible(result.get("model", "unknown")):
+                    continue
                 for test in result.get("tests", []):
                     value = test.get("elapsed_seconds")
                     if value is not None:
                         samples.setdefault(test.get("label", test.get("id", "context")), {}).setdefault(result.get("model", "unknown"), []).append(float(value))
 
         self.chart_canvas.delete("all")
-        width = max(self.chart_canvas.winfo_width(), 520)
+        viewport_width = max(self.chart_canvas.winfo_width(), 520)
+        chart_models = {model for group in (paired_samples if metric == "Quick throughput (prompt + generation)" else samples).values() for model in group}
+        width = max(viewport_width, 320 + len(chart_models) * 90 if chart_models else viewport_width)
         height = max(self.chart_canvas.winfo_height(), 250)
         higher_is_better = "latency" not in metric.lower()
         direction = "higher is better" if higher_is_better else "lower is better"
-        self.chart_canvas.create_text(18, 18, anchor="w", text=f"{metric}  |  {direction}", fill=COLORS["text"], font=("Segoe UI", 11, "bold"))
+        if metric == "Quick throughput (prompt + generation)" and self.total_time_filter_var.get():
+            direction = "throughput higher; total time lower"
+        chart_title = metric
+        if metric == "Quick throughput (prompt + generation)" and self.total_time_filter_var.get():
+            chart_title += " + total processing time"
+        self.chart_canvas.create_text(18, 18, anchor="w", text=f"{chart_title}  |  {direction}", fill=COLORS["text"], font=("Segoe UI", 11, "bold"))
         self.chart_canvas.create_text(width - 20, 18, anchor="e", text="session + saved results", fill=COLORS["muted"], font=("Segoe UI", 8))
         if metric == "Quick throughput (prompt + generation)":
             if not paired_samples:
                 self.chart_canvas.create_text(width / 2, height / 2, text="Run a quick speed test to populate the comparison chart", fill=COLORS["muted"], font=("Segoe UI", 10))
+                self.chart_canvas.configure(scrollregion=(0, 0, width, height))
                 return
             self._draw_throughput_chart(paired_samples, width, height)
             return
         if not samples:
             self.chart_canvas.create_text(width / 2, height / 2, text="Run a benchmark to populate the comparison chart", fill=COLORS["muted"], font=("Segoe UI", 10))
+            self.chart_canvas.configure(scrollregion=(0, 0, width, height))
             return
 
         averages: dict[str, dict[str, float]] = {
@@ -600,6 +752,7 @@ class BenchmarkApp(tk.Tk):
         }
         averages = {group: models for group, models in averages.items() if models}
         if not averages:
+            self.chart_canvas.configure(scrollregion=(0, 0, width, height))
             return
         models = sorted({model for group in averages.values() for model in group})
         maximum = max(value for group in averages.values() for value in group.values()) or 1.0
@@ -640,6 +793,7 @@ class BenchmarkApp(tk.Tk):
             if len(label) > 18:
                 label = label[:16] + "..."
             self.chart_canvas.create_text(group_center, top + plot_height + 12, text=label, fill=COLORS["muted"], font=("Consolas", 8), angle=0)
+        self.chart_canvas.configure(scrollregion=(0, 0, width, height))
 
     def _draw_throughput_chart(self, samples: dict[str, dict[str, dict[str, list[float]]]], width: int, height: int) -> None:
         models = sorted({model for group in samples.values() for model in group})
@@ -654,10 +808,13 @@ class BenchmarkApp(tk.Tk):
             }
             for group, model_values in samples.items()
         }
-        all_values = [value for group in averages.values() for pair in group.values() for value in pair.values() if value is not None]
-        if not all_values:
+        include_time = self.total_time_filter_var.get()
+        throughput_values = [pair[kind] for group in averages.values() for pair in group.values() for kind in ("prompt", "generation") if pair.get(kind) is not None]
+        time_values = [pair["time"] for group in averages.values() for pair in group.values() if pair.get("time") is not None]
+        if not throughput_values and not (include_time and time_values):
             return
-        maximum = max(all_values) or 1.0
+        maximum = max(throughput_values) if throughput_values else 1.0
+        time_maximum = max(time_values) if time_values else 1.0
         left, right, top, bottom = 55, 22, 62, 58
         plot_width = max(160, width - left - right)
         plot_height = max(100, height - top - bottom)
@@ -675,35 +832,51 @@ class BenchmarkApp(tk.Tk):
         legend_x += 85
         self.chart_canvas.create_rectangle(legend_x, 37, legend_x + 10, 47, fill=COLORS["panel_2"], outline=COLORS["muted"])
         self.chart_canvas.create_text(legend_x + 15, 42, anchor="w", text="generation", fill=COLORS["muted"], font=("Consolas", 8))
+        if include_time:
+            legend_x += 85
+            self.chart_canvas.create_rectangle(legend_x, 37, legend_x + 10, 47, fill=COLORS["panel_2"], outline=COLORS["muted"], stipple="gray25")
+            self.chart_canvas.create_text(legend_x + 15, 42, anchor="w", text="total time", fill=COLORS["muted"], font=("Consolas", 8))
 
         for fraction in (0, 0.25, 0.5, 0.75, 1):
             y = top + plot_height - plot_height * fraction
             self.chart_canvas.create_line(left, y, width - right, y, fill="#20304a", width=1)
             self.chart_canvas.create_text(left - 8, y, anchor="e", text=f"{maximum * fraction:.0f}", fill=COLORS["muted"], font=("Consolas", 8))
+            if include_time:
+                self.chart_canvas.create_text(width - right + 8, y, anchor="w", text=f"{time_maximum * fraction:.2f}s", fill=COLORS["muted"], font=("Consolas", 8))
+        self.chart_canvas.create_text(left, top - 7, anchor="w", text="tok/s", fill=COLORS["muted"], font=("Consolas", 8))
+        if include_time:
+            self.chart_canvas.create_text(width - right, top - 7, anchor="e", text="seconds", fill=COLORS["muted"], font=("Consolas", 8))
 
         group_width = plot_width / max(1, len(groups))
-        bar_count = max(1, len(models) * 2)
+        kinds = ["prompt", "generation"] + (["time"] if include_time else [])
+        bar_count = max(1, len(models) * len(kinds))
         bar_width = min(24, max(6, group_width / (bar_count + 1)))
         for group_index, group in enumerate(groups):
             center = left + group_width * group_index + group_width / 2
-            for model_index, model in enumerate(models):
-                pair = averages[group].get(model, {})
-                for kind_index, kind in enumerate(("prompt", "generation")):
+            for kind_index, kind in enumerate(kinds):
+                for model_index, model in enumerate(models):
+                    pair = averages[group].get(model, {})
                     value = pair.get(kind)
                     if value is None:
                         continue
-                    bar_index = model_index * 2 + kind_index
+                    bar_index = kind_index * len(models) + model_index
                     x = center + (bar_index - (bar_count - 1) / 2) * bar_width
-                    y = top + plot_height - plot_height * value / maximum
+                    scale_maximum = time_maximum if kind == "time" else maximum
+                    y = top + plot_height - plot_height * value / scale_maximum
                     options = {"fill": palette[model_index % len(palette)], "outline": ""}
                     if kind == "prompt":
                         options["stipple"] = "gray50"
+                    elif kind == "time":
+                        options["stipple"] = "gray25"
+                        options["outline"] = COLORS["muted"]
                     self.chart_canvas.create_rectangle(x - bar_width / 2 + 1, y, x + bar_width / 2 - 1, top + plot_height, **options)
-                    self.chart_canvas.create_text(x, y - 5, anchor="s", text=f"{value:.0f}", fill=COLORS["text"], font=("Segoe UI", 7, "bold"))
+                    label = f"{value:.2f}s" if kind == "time" else f"{value:.0f}"
+                    self.chart_canvas.create_text(x, y - 5, anchor="s", text=label, fill=COLORS["text"], font=("Segoe UI", 7, "bold"))
             label = group.replace("Repository context (", "repo: ").replace(")", "")
             if len(label) > 18:
                 label = label[:16] + "..."
             self.chart_canvas.create_text(center, top + plot_height + 12, text=label, fill=COLORS["muted"], font=("Consolas", 8))
+        self.chart_canvas.configure(scrollregion=(0, 0, width, height))
 
     @staticmethod
     def _clock() -> str:
@@ -741,16 +914,10 @@ class BenchmarkApp(tk.Tk):
                 elif kind == "result":
                     self.results.append(payload)
                     self.quality_history.append(payload)
+                    self._insert_quality_row(payload)
                     passed = payload["rubric"]["passed"]
                     status = "PASS" if passed else "MISS"
-                    item = self.result_tree.insert("", "end", values=(payload["model"], payload["task_id"], "QUALITY", f"{payload['elapsed_seconds']}s", payload["turns_used"], "n/a", payload["speed"]["completion_tokens_per_second"], f"{status} / {len(payload['changed_files'])} files"))
-                    self.row_details[item] = ("quality", payload)
-                    if passed:
-                        self.result_tree.item(item, tags=("pass",))
-                    self.result_tree.tag_configure("pass", foreground=COLORS["lime"])
-                    count = len(self.results)
-                    passed_count = sum(item["rubric"]["passed"] for item in self.results)
-                    self.pass_count_var.set(f"{passed_count} / {count}")
+                    self._update_pass_metric()
                     self._log(f"{payload['task_id']}: {status} in {payload['elapsed_seconds']}s", "good" if passed else "warn")
                     self._draw_chart()
                 elif kind == "speed_turn":
@@ -766,18 +933,21 @@ class BenchmarkApp(tk.Tk):
                     self._append_stream(f"{model}|speed|{event['test_id']}", f"{model}  |  QUICK SPEED  |  {event['test_id']}  |  live output", event.get("content", ""), "speed")
                 elif kind == "speed_result":
                     self.speed_history.append(payload)
-                    for test in payload["tests"]:
-                        prompt_speed = test["prompt_tokens_per_second"] if test["prompt_tokens_per_second"] is not None else "n/a"
-                        item = self.result_tree.insert("", "end", values=(payload["model"], f"quick / {test['label']}", "SPEED", f"{test['elapsed_seconds']}s", test["completion_tokens"], prompt_speed, test["generation_tokens_per_second"], f"{test['context_tokens_estimate']} ctx tok"))
-                        self.row_details[item] = ("speed", {"model": payload["model"], "warmup_elapsed_seconds": payload["warmup_elapsed_seconds"], **test})
+                    self._insert_speed_rows(payload)
                     self._log(f"{payload['model']}: speed test complete; warm-up took {payload['warmup_elapsed_seconds']}s and was excluded.", "good")
                     self._draw_chart()
                 elif kind == "prepare_done":
                     self._log(f"Prepared {len(payload)} disposable project copy/copies.", "good")
                 elif kind == "run_done":
+                    result_path = Path(payload).resolve()
+                    self.loaded_history_files.add(result_path)
+                    self.displayed_history_files.add(result_path)
                     self.current_var.set(f"Results saved to {payload}")
                     self._log(f"Run complete. Results saved to {payload}", "good")
                 elif kind == "speed_done":
+                    result_path = Path(payload).resolve()
+                    self.loaded_history_files.add(result_path)
+                    self.displayed_history_files.add(result_path)
                     self.current_var.set(f"Speed results saved to {payload}")
                     self._log(f"Speed test complete. Results saved to {payload}", "good")
                 elif kind == "error":
@@ -804,7 +974,7 @@ class BenchmarkApp(tk.Tk):
             return
         rubric = result["rubric"]
         missing = [term for check in rubric["checks"] for term in check.get("missing_terms", [])]
-        detail = f"{result['model']} | {result['task_id']} | changed: {', '.join(result['changed_files']) or 'none'} | {result['started_at']} -> {result['finished_at']}"
+        detail = f"{result.get('model', 'unknown')} | {result.get('task_id', 'quality')} | changed: {', '.join(result.get('changed_files', [])) or 'none'} | {result.get('started_at', 'time unavailable')} -> {result.get('finished_at', 'time unavailable')}"
         if missing:
             detail += f" | missing rubric terms: {', '.join(missing)}"
         self.detail_var.set(detail)
