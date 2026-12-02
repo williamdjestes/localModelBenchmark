@@ -110,12 +110,6 @@ def speed_test_cases(repository_context: str | None = None, repository_label: st
 
     cases = [
         {
-            "id": "short",
-            "label": "Short context",
-            "prompt": "Respond with exactly 64 space-separated copies of the token SPEED. Do not explain.",
-            "context_chars": 0,
-        },
-        {
             "id": "medium",
             "label": "Medium context",
             "prompt": "Read the synthetic context below, then respond with exactly 64 space-separated copies of the token SPEED. Do not explain.\n\n" + context(40),

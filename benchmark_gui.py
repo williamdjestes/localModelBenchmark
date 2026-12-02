@@ -296,8 +296,8 @@ class BenchmarkApp(tk.Tk):
         chart_toolbar.grid(row=0, column=0, sticky="ew")
         chart_toolbar.grid_columnconfigure(1, weight=1)
         tk.Label(chart_toolbar, text="COMPARE", bg=COLORS["bg"], fg=COLORS["text"], font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w")
-        self.chart_metric_var = tk.StringVar(value="Quality pass rate")
-        self.chart_metric_combo = ttk.Combobox(chart_toolbar, textvariable=self.chart_metric_var, state="readonly", values=["Quick prompt tok/s", "Quick generation tok/s", "Quick latency (sec)", "Quality pass rate", "Quality generation tok/s", "Quality latency (sec)"], width=24, font=("Segoe UI", 9))
+        self.chart_metric_var = tk.StringVar(value="Quick throughput (prompt + generation)")
+        self.chart_metric_combo = ttk.Combobox(chart_toolbar, textvariable=self.chart_metric_var, state="readonly", values=["Quick throughput (prompt + generation)", "Quick latency (sec)", "Quality pass rate", "Quality generation tok/s", "Quality latency (sec)"], width=32, font=("Segoe UI", 9))
         self.chart_metric_combo.grid(row=0, column=2, sticky="e")
         self.chart_metric_combo.bind("<<ComboboxSelected>>", lambda _event: self._draw_chart())
         self.chart_canvas = tk.Canvas(chart_tab, bg=COLORS["ink"], highlightbackground=COLORS["border"], highlightthickness=1, bd=0)
@@ -412,7 +412,7 @@ class BenchmarkApp(tk.Tk):
         self._clear_response_feed()
         self._set_busy(True, "QUICK SPEED TEST IN FLIGHT")
         self.progress.start(12)
-        self._log(f"Speed test: {len(models)} selected model(s), 4 context sizes each.", "accent")
+        self._log(f"Speed test: {len(models)} selected model(s), 3 context sizes each.", "accent")
         self._log(f"Repository-scale context: {self.speed_repo_var.get()} (copy and warm-up are not timed).", "accent")
         threading.Thread(target=self._speed_worker, args=(models, self.speed_repo_var.get(), self.api_var.get().strip()), daemon=True).start()
 
@@ -543,8 +543,21 @@ class BenchmarkApp(tk.Tk):
             return
         metric = self.chart_metric_var.get()
         samples: dict[str, dict[str, list[float]]] = {}
+        paired_samples: dict[str, dict[str, dict[str, list[float]]]] = {}
         quick = metric.startswith("Quick")
-        if metric == "Quality pass rate":
+        if metric == "Quick throughput (prompt + generation)":
+            for result in self.speed_history:
+                for test in result.get("tests", []):
+                    model = result.get("model", "unknown")
+                    group = test.get("label", test.get("id", "context"))
+                    pair = paired_samples.setdefault(group, {}).setdefault(model, {"prompt": [], "generation": []})
+                    prompt = test.get("prompt_tokens_per_second")
+                    generation = test.get("generation_tokens_per_second", test.get("completion_tokens_per_second"))
+                    if prompt is not None:
+                        pair["prompt"].append(float(prompt))
+                    if generation is not None:
+                        pair["generation"].append(float(generation))
+        elif metric == "Quality pass rate":
             for result in self.quality_history:
                 samples.setdefault("Quality tasks", {}).setdefault(result.get("model", "unknown"), []).append(100.0 if result.get("rubric", {}).get("passed") else 0.0)
         elif metric == "Quality generation tok/s":
@@ -557,18 +570,10 @@ class BenchmarkApp(tk.Tk):
             for result in self.quality_history:
                 if result.get("elapsed_seconds") is not None:
                     samples.setdefault("Quality tasks", {}).setdefault(result.get("model", "unknown"), []).append(float(result["elapsed_seconds"]))
-        else:
-            if metric == "Quick prompt tok/s":
-                value_key = "prompt_tokens_per_second"
-            elif metric == "Quick generation tok/s":
-                value_key = "generation_tokens_per_second"
-            else:
-                value_key = "elapsed_seconds"
+        elif metric == "Quick latency (sec)":
             for result in self.speed_history:
                 for test in result.get("tests", []):
-                    value = test.get(value_key)
-                    if value is None and value_key == "generation_tokens_per_second":
-                        value = test.get("completion_tokens_per_second")
+                    value = test.get("elapsed_seconds")
                     if value is not None:
                         samples.setdefault(test.get("label", test.get("id", "context")), {}).setdefault(result.get("model", "unknown"), []).append(float(value))
 
@@ -579,6 +584,12 @@ class BenchmarkApp(tk.Tk):
         direction = "higher is better" if higher_is_better else "lower is better"
         self.chart_canvas.create_text(18, 18, anchor="w", text=f"{metric}  |  {direction}", fill=COLORS["text"], font=("Segoe UI", 11, "bold"))
         self.chart_canvas.create_text(width - 20, 18, anchor="e", text="session + saved results", fill=COLORS["muted"], font=("Segoe UI", 8))
+        if metric == "Quick throughput (prompt + generation)":
+            if not paired_samples:
+                self.chart_canvas.create_text(width / 2, height / 2, text="Run a quick speed test to populate the comparison chart", fill=COLORS["muted"], font=("Segoe UI", 10))
+                return
+            self._draw_throughput_chart(paired_samples, width, height)
+            return
         if not samples:
             self.chart_canvas.create_text(width / 2, height / 2, text="Run a benchmark to populate the comparison chart", fill=COLORS["muted"], font=("Segoe UI", 10))
             return
@@ -629,6 +640,70 @@ class BenchmarkApp(tk.Tk):
             if len(label) > 18:
                 label = label[:16] + "..."
             self.chart_canvas.create_text(group_center, top + plot_height + 12, text=label, fill=COLORS["muted"], font=("Consolas", 8), angle=0)
+
+    def _draw_throughput_chart(self, samples: dict[str, dict[str, dict[str, list[float]]]], width: int, height: int) -> None:
+        models = sorted({model for group in samples.values() for model in group})
+        groups = list(samples)
+        averages = {
+            group: {
+                model: {
+                    kind: (sum(values) / len(values)) if values else None
+                    for kind, values in pair.items()
+                }
+                for model, pair in model_values.items()
+            }
+            for group, model_values in samples.items()
+        }
+        all_values = [value for group in averages.values() for pair in group.values() for value in pair.values() if value is not None]
+        if not all_values:
+            return
+        maximum = max(all_values) or 1.0
+        left, right, top, bottom = 55, 22, 62, 58
+        plot_width = max(160, width - left - right)
+        plot_height = max(100, height - top - bottom)
+        palette = [COLORS["cyan"], COLORS["blue"], COLORS["coral"], COLORS["lime"], "#c69cff", "#f6c85f"]
+
+        legend_x = left
+        for model_index, model in enumerate(models):
+            color = palette[model_index % len(palette)]
+            label = model if len(model) <= 19 else "..." + model[-16:]
+            self.chart_canvas.create_rectangle(legend_x, 37, legend_x + 10, 47, fill=color, outline="")
+            self.chart_canvas.create_text(legend_x + 15, 42, anchor="w", text=label, fill=COLORS["muted"], font=("Consolas", 8))
+            legend_x += max(85, len(label) * 7 + 30)
+        self.chart_canvas.create_rectangle(legend_x, 37, legend_x + 10, 47, fill=COLORS["panel_2"], outline=COLORS["muted"], stipple="gray50")
+        self.chart_canvas.create_text(legend_x + 15, 42, anchor="w", text="prompt read", fill=COLORS["muted"], font=("Consolas", 8))
+        legend_x += 85
+        self.chart_canvas.create_rectangle(legend_x, 37, legend_x + 10, 47, fill=COLORS["panel_2"], outline=COLORS["muted"])
+        self.chart_canvas.create_text(legend_x + 15, 42, anchor="w", text="generation", fill=COLORS["muted"], font=("Consolas", 8))
+
+        for fraction in (0, 0.25, 0.5, 0.75, 1):
+            y = top + plot_height - plot_height * fraction
+            self.chart_canvas.create_line(left, y, width - right, y, fill="#20304a", width=1)
+            self.chart_canvas.create_text(left - 8, y, anchor="e", text=f"{maximum * fraction:.0f}", fill=COLORS["muted"], font=("Consolas", 8))
+
+        group_width = plot_width / max(1, len(groups))
+        bar_count = max(1, len(models) * 2)
+        bar_width = min(24, max(6, group_width / (bar_count + 1)))
+        for group_index, group in enumerate(groups):
+            center = left + group_width * group_index + group_width / 2
+            for model_index, model in enumerate(models):
+                pair = averages[group].get(model, {})
+                for kind_index, kind in enumerate(("prompt", "generation")):
+                    value = pair.get(kind)
+                    if value is None:
+                        continue
+                    bar_index = model_index * 2 + kind_index
+                    x = center + (bar_index - (bar_count - 1) / 2) * bar_width
+                    y = top + plot_height - plot_height * value / maximum
+                    options = {"fill": palette[model_index % len(palette)], "outline": ""}
+                    if kind == "prompt":
+                        options["stipple"] = "gray50"
+                    self.chart_canvas.create_rectangle(x - bar_width / 2 + 1, y, x + bar_width / 2 - 1, top + plot_height, **options)
+                    self.chart_canvas.create_text(x, y - 5, anchor="s", text=f"{value:.0f}", fill=COLORS["text"], font=("Segoe UI", 7, "bold"))
+            label = group.replace("Repository context (", "repo: ").replace(")", "")
+            if len(label) > 18:
+                label = label[:16] + "..."
+            self.chart_canvas.create_text(center, top + plot_height + 12, text=label, fill=COLORS["muted"], font=("Consolas", 8))
 
     @staticmethod
     def _clock() -> str:
