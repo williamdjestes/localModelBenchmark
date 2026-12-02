@@ -24,6 +24,7 @@ TASK_FILE = ROOT / "benchmarks" / "tasks.json"
 WORKSPACE_ROOT = ROOT / "benchmark_workspaces"
 RESULT_ROOT = ROOT / "benchmark_results"
 DEFAULT_API_BASE = os.environ.get("LMSTUDIO_API_BASE", "http://localhost:1234/v1").rstrip("/")
+DEFAULT_SHARED_CONTEXT_LENGTH = 32_768
 DEFAULT_SOURCES = {
     "stellarLasers": ROOT.parent / "stellarLasers",
     "quantumFirmware": ROOT.parent / "QuantumFirmware",
@@ -71,6 +72,70 @@ SAFE_COMMANDS = (
     "python -m pytest",
     "python -m unittest",
 )
+
+
+def build_repository_context(root: Path, max_chars: int = 60_000) -> str:
+    """Build a bounded text-only context from a disposable repository copy."""
+    sections: list[str] = []
+    total = 0
+    for path in iter_files(root):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in data[:4096]:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        if not text.strip():
+            continue
+        relative = str(path.relative_to(root)).replace(os.sep, "/")
+        section = f"--- {relative} ---\n{text[:8_000]}\n"
+        if total + len(section) > max_chars:
+            remaining = max_chars - total
+            if remaining > 200:
+                sections.append(section[:remaining])
+            break
+        sections.append(section)
+        total += len(section)
+    return "\n".join(sections)
+
+
+def speed_test_cases(repository_context: str | None = None, repository_label: str = "local repo") -> list[dict[str, Any]]:
+    """Return deterministic prompts whose context grows without testing quality."""
+    def context(records: int) -> str:
+        return "\n".join(
+            f"record-{index:03d}: component=module_{index % 11}; state=ready; checksum={index * 7919 % 100000:05d}; note=synthetic benchmark context"
+            for index in range(records)
+        )
+
+    cases = [
+        {
+            "id": "short",
+            "label": "Short context",
+            "prompt": "Respond with exactly 64 space-separated copies of the token SPEED. Do not explain.",
+            "context_chars": 0,
+        },
+        {
+            "id": "medium",
+            "label": "Medium context",
+            "prompt": "Read the synthetic context below, then respond with exactly 64 space-separated copies of the token SPEED. Do not explain.\n\n" + context(40),
+            "context_chars": len(context(40)),
+        },
+        {
+            "id": "long",
+            "label": "Long context",
+            "prompt": "Read the synthetic context below, then respond with exactly 64 space-separated copies of the token SPEED. Do not explain.\n\n" + context(160),
+            "context_chars": len(context(160)),
+        },
+    ]
+    if repository_context:
+        cases.append({
+            "id": "repository",
+            "label": f"Repository context ({repository_label})",
+            "prompt": "Read the repository context below, then respond with exactly 64 space-separated copies of the token SPEED. Do not explain.\n\n" + repository_context,
+            "context_chars": len(repository_context),
+        })
+    return cases
 
 
 class BenchmarkError(RuntimeError):
@@ -265,6 +330,12 @@ class LMStudioClient:
         self.max_tokens = max_tokens
         self.timeout = timeout
 
+    @property
+    def native_base_url(self) -> str:
+        if self.base_url.endswith("/v1"):
+            return self.base_url[:-3] + "/api/v1"
+        return self.base_url + "/api/v1"
+
     def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
         request = Request(
@@ -282,27 +353,190 @@ class LMStudioClient:
         except URLError as error:
             raise BenchmarkError(f"Could not reach LM Studio at {self.base_url}: {error.reason}") from error
 
-    def complete(self, messages: list[dict[str, str]]) -> tuple[str, dict[str, Any]]:
+    def _stream_request(self, payload: dict[str, Any], on_delta: Callable[[str], None]) -> tuple[str, dict[str, Any]]:
+        body = json.dumps(payload).encode("utf-8")
+        request = Request(
+            self.base_url + "/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
+        parts: list[str] = []
+        usage: dict[str, Any] = {}
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                    for choice in chunk.get("choices", []):
+                        delta = choice.get("delta") or {}
+                        text = delta.get("content") or delta.get("reasoning_content") or ""
+                        if text:
+                            parts.append(text)
+                            on_delta(text)
+        except HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")
+            raise BenchmarkError(f"LM Studio streaming HTTP {error.code}: {detail[:500]}") from error
+        except URLError as error:
+            raise BenchmarkError(f"Could not reach LM Studio streaming API at {self.base_url}: {error.reason}") from error
+        return "".join(parts), usage
+
+    def _native_request(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        request = Request(
+            self.native_base_url + path,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")
+            raise BenchmarkError(f"LM Studio native API HTTP {error.code}: {detail[:500]}") from error
+        except URLError as error:
+            raise BenchmarkError(f"Could not reach LM Studio native API at {self.native_base_url}: {error.reason}") from error
+
+    def _native_stream_request(self, payload: dict[str, Any], on_delta: Callable[[str], None]) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        request = Request(
+            self.native_base_url + "/chat",
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
+        result: dict[str, Any] = {}
+        event_name = ""
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line.startswith("event:"):
+                        event_name = line[6:].strip()
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        data = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    event_type = data.get("type", event_name)
+                    if event_type == "error":
+                        error = data.get("error") or {}
+                        raise BenchmarkError(error.get("message", "LM Studio native stream error"))
+                    if event_type in {"message.delta", "reasoning.delta"} and data.get("content"):
+                        on_delta(data["content"])
+                    if event_type == "chat.end":
+                        result = data.get("result") or {}
+        except HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")
+            raise BenchmarkError(f"LM Studio native streaming HTTP {error.code}: {detail[:500]}") from error
+        except URLError as error:
+            raise BenchmarkError(f"Could not reach LM Studio native streaming API at {self.native_base_url}: {error.reason}") from error
+        return result
+
+    def native_models(self) -> list[dict[str, Any]]:
+        request = Request(self.native_base_url + "/models", method="GET")
+        try:
+            with urlopen(request, timeout=20) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except (HTTPError, URLError, json.JSONDecodeError) as error:
+            raise BenchmarkError(f"Could not list LM Studio native model metadata: {error}") from error
+        return [model for model in data.get("models", []) if model.get("type") == "llm"]
+
+    def shared_context_length(self, model_ids: list[str]) -> tuple[int, dict[str, Any]]:
+        """Choose one safe context length that every selected model can support."""
+        try:
+            metadata = self.native_models()
+        except BenchmarkError as error:
+            return DEFAULT_SHARED_CONTEXT_LENGTH, {"source": "fallback", "reason": str(error), "limits": {}}
+        selected: dict[str, int] = {}
+        for model in metadata:
+            identifiers = {model.get("key"), model.get("selected_variant")}
+            identifiers.update(instance.get("id") for instance in model.get("loaded_instances", []))
+            if not identifiers.intersection(model_ids):
+                continue
+            maximum = model.get("max_context_length")
+            if isinstance(maximum, (int, float)) and maximum > 0:
+                selected[next(identifier for identifier in identifiers if identifier in model_ids)] = int(maximum)
+        limits = list(selected.values())
+        shared = min([DEFAULT_SHARED_CONTEXT_LENGTH, *limits]) if limits else DEFAULT_SHARED_CONTEXT_LENGTH
+        return max(1024, shared), {"source": "native_metadata" if limits else "fallback", "limits": selected}
+
+    def complete(self, messages: list[dict[str, str]], structured: bool = True, on_delta: Callable[[str], None] | None = None) -> tuple[str, dict[str, Any]]:
         payload = {
             "model": self.model,
             "messages": messages,
             "temperature": 0.1,
             "max_tokens": self.max_tokens,
-            "stream": False,
-            "response_format": {"type": "json_object"},
+            "stream": on_delta is not None,
         }
+        if structured:
+            payload["response_format"] = {"type": "json_object"}
         try:
+            if on_delta is not None:
+                return self._stream_request(payload, on_delta)
             response = self._request(payload)
         except BenchmarkError as error:
-            if "response_format" not in str(error):
+            if not structured or "response_format" not in str(error):
                 raise
             payload.pop("response_format")
+            if on_delta is not None:
+                return self._stream_request(payload, on_delta)
             response = self._request(payload)
         choices = response.get("choices") or []
         if not choices:
             raise BenchmarkError(f"LM Studio returned no choices: {json.dumps(response)[:500]}")
         message = choices[0].get("message") or {}
         return message.get("content", ""), response.get("usage", {})
+
+    def native_complete(self, messages: list[dict[str, str]], context_length: int, on_delta: Callable[[str], None] | None = None) -> tuple[str, dict[str, Any]]:
+        system_messages = [message["content"] for message in messages if message.get("role") == "system"]
+        user_messages = [message["content"] for message in messages if message.get("role") != "system"]
+        payload = {
+            "model": self.model,
+            "system_prompt": "\n\n".join(system_messages),
+            "input": "\n\n".join(user_messages),
+            "temperature": 0.1,
+            "max_output_tokens": self.max_tokens,
+            "context_length": context_length,
+            "stream": on_delta is not None,
+            "store": False,
+        }
+        response = self._native_stream_request(payload, on_delta) if on_delta is not None else self._native_request("/chat", payload)
+        content = ""
+        for item in response.get("output", []):
+            if item.get("type") == "message":
+                value = item.get("content", "")
+                content = value if isinstance(value, str) else json.dumps(value)
+                break
+        stats = response.get("stats") or {}
+        usage: dict[str, Any] = {
+            "prompt_tokens": stats.get("input_tokens", 0),
+            "completion_tokens": stats.get("total_output_tokens", 0),
+            "native_tokens_per_second": stats.get("tokens_per_second"),
+            "time_to_first_token_seconds": stats.get("time_to_first_token_seconds"),
+            "model_load_time_seconds": stats.get("model_load_time_seconds", 0),
+        }
+        if usage["time_to_first_token_seconds"] is not None:
+            processing_seconds = max(
+                float(usage["time_to_first_token_seconds"]) - float(usage["model_load_time_seconds"] or 0),
+                0.001,
+            )
+            usage["prompt_processing_seconds"] = processing_seconds
+            usage["prompt_tokens_per_second"] = round(usage["prompt_tokens"] / processing_seconds, 2)
+        return content, usage
 
     def models(self) -> list[str]:
         request = Request(self.base_url + "/models", method="GET")
@@ -383,6 +617,7 @@ def run_task(
     workspace: Path,
     max_turns: int,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_delta: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     before = snapshot(workspace)
     messages: list[dict[str, str]] = [
@@ -397,6 +632,7 @@ def run_task(
         {"role": "user", "content": task_prompt(task, workspace)},
     ]
     started = time.perf_counter()
+    started_at = datetime.now(timezone.utc).isoformat()
     turns: list[dict[str, Any]] = []
     final: dict[str, Any] | None = None
     total_usage: dict[str, int] = {}
@@ -404,14 +640,22 @@ def run_task(
 
     for turn_number in range(1, max_turns + 1):
         try:
-            content, usage = client.complete(messages)
+            delta_seen = False
+
+            def receive_delta(delta: str) -> None:
+                nonlocal delta_seen
+                delta_seen = True
+                if on_delta:
+                    on_delta(delta)
+
+            content, usage = client.complete(messages, on_delta=receive_delta if on_delta else None)
             for key, value in usage.items():
                 if isinstance(value, int):
                     total_usage[key] = total_usage.get(key, 0) + value
             parsed = extract_json(content)
             turns.append({"turn": turn_number, "response": content, "parsed": parsed})
             if on_event:
-                on_event({"type": "turn", "turn": turn_number, "action": parsed.get("action") if parsed else None})
+                on_event({"type": "turn", "turn": turn_number, "action": parsed.get("action") if parsed else None, "content": content, "usage": usage, "streamed": delta_seen})
             if parsed is None:
                 messages.extend([
                     {"role": "assistant", "content": content},
@@ -432,15 +676,27 @@ def run_task(
             break
 
     after = snapshot(workspace)
+    finished_at = datetime.now(timezone.utc).isoformat()
+    elapsed_seconds = time.perf_counter() - started
+    reported_completion_tokens = total_usage.get("completion_tokens", 0)
+    estimated_completion_tokens = sum(max(1, round(len(turn["response"]) / 4)) for turn in turns)
+    completion_tokens = reported_completion_tokens or estimated_completion_tokens
     changed = sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
     return {
         "task_id": task["id"],
         "repo": task["repo"],
         "model": client.model,
-        "elapsed_seconds": round(time.perf_counter() - started, 3),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "elapsed_seconds": round(elapsed_seconds, 3),
         "turns_used": len(turns),
         "max_turns": max_turns,
         "usage": total_usage,
+        "speed": {
+            "completion_tokens": completion_tokens,
+            "token_source": "reported" if reported_completion_tokens else "estimated",
+            "completion_tokens_per_second": round(completion_tokens / elapsed_seconds, 2) if elapsed_seconds else 0,
+        },
         "finished": final is not None,
         "final": final,
         "error": error,
@@ -448,6 +704,100 @@ def run_task(
         "rubric": check_task(task, workspace),
         "turns": turns,
     }
+
+
+def run_speed_test(
+    client: LMStudioClient,
+    repository_context: str | None = None,
+    repository_label: str = "local repo",
+    context_length: int | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Measure completion latency and token rate without judging the response."""
+    tests: list[dict[str, Any]] = []
+    use_native = context_length is not None
+    native_fallback_reason: str | None = None
+    warmup_started = time.perf_counter()
+    warmup_messages = [
+        {"role": "system", "content": "Warm up the local inference server. Reply with WARM."},
+        {"role": "user", "content": "Reply with WARM and nothing else."},
+    ]
+    if use_native:
+        try:
+            client.native_complete(warmup_messages, context_length or DEFAULT_SHARED_CONTEXT_LENGTH)
+        except BenchmarkError as error:
+            use_native = False
+            native_fallback_reason = str(error)
+            client.complete(warmup_messages, structured=False)
+    else:
+        client.complete(warmup_messages, structured=False)
+    warmup_elapsed_seconds = time.perf_counter() - warmup_started
+    for case in speed_test_cases(repository_context, repository_label):
+        started = time.perf_counter()
+        started_at = datetime.now(timezone.utc).isoformat()
+        messages = [
+            {"role": "system", "content": "You are a latency test endpoint. Follow the output-length instruction exactly."},
+            {"role": "user", "content": case["prompt"]},
+        ]
+        delta_callback = None
+        delta_seen = False
+        if on_event:
+            def receive_speed_delta(delta: str, case_id: str = case["id"]) -> None:
+                nonlocal delta_seen
+                delta_seen = True
+                on_event({"type": "speed_delta", "test_id": case_id, "content": delta})
+
+            delta_callback = receive_speed_delta
+        if use_native:
+            content, usage = client.native_complete(messages, context_length or DEFAULT_SHARED_CONTEXT_LENGTH, on_delta=delta_callback)
+        else:
+            content, usage = client.complete(messages, structured=False, on_delta=delta_callback)
+        elapsed_seconds = time.perf_counter() - started
+        finished_at = datetime.now(timezone.utc).isoformat()
+        reported_completion_tokens = usage.get("completion_tokens", 0)
+        completion_tokens = reported_completion_tokens or max(1, round(len(content) / 4))
+        prompt_tokens = usage.get("prompt_tokens", 0) or max(1, round((len(case["prompt"]) + 80) / 4))
+        generation_tokens_per_second = usage.get("native_tokens_per_second") or (completion_tokens / elapsed_seconds if elapsed_seconds else 0)
+        result = {
+            "id": case["id"],
+            "label": case["label"],
+            "context_chars": case["context_chars"],
+            "context_tokens_estimate": max(1, round(case["context_chars"] / 4)),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "token_source": "reported" if reported_completion_tokens else "estimated",
+            "elapsed_seconds": round(elapsed_seconds, 3),
+            "prompt_processing_seconds": usage.get("prompt_processing_seconds"),
+            "prompt_tokens_per_second": usage.get("prompt_tokens_per_second"),
+            "generation_tokens_per_second": round(float(generation_tokens_per_second), 2),
+            "completion_tokens_per_second": round(float(generation_tokens_per_second), 2),
+            "context_length_requested": context_length,
+            "context_override_applied": use_native,
+            "streamed": delta_seen,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "response_chars": len(content),
+        }
+        tests.append(result)
+        if on_event:
+            on_event({"type": "speed", "test": result, "content": content, "usage": usage, "streamed": delta_seen})
+    return {
+        "model": client.model,
+        "warmup_elapsed_seconds": round(warmup_elapsed_seconds, 3),
+        "warmup_used_native": context_length is not None and native_fallback_reason is None,
+        "context_length_requested": context_length,
+        "context_override_applied": use_native,
+        "native_fallback_reason": native_fallback_reason,
+        "tests": tests,
+    }
+
+
+def save_speed_results(api_base: str, results: list[dict[str, Any]]) -> Path:
+    RESULT_ROOT.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    output = RESULT_ROOT / f"speed_{stamp}.json"
+    output.write_text(json.dumps({"api_base": api_base, "speed_tests": results}, indent=2), encoding="utf-8")
+    return output
 
 
 def save_results(api_base: str, results: list[dict[str, Any]]) -> Path:
