@@ -1,0 +1,38 @@
+[
+  {
+    "id": "java-maintenance-context",
+    "repo": "stellarLasers",
+    "prompt": "Act as the maintainer receiving this Java desktop application from another developer. Explore enough of the repository to produce benchmark_artifacts/assessment.json. The JSON must contain exactly these top-level fields: project_type (string), build_system (string), likely_entrypoints (array of strings), portability_risks (array of strings), recommended_first_test (string), and evidence (array of objects with path and fact strings). Base every statement on repository evidence. Call out the project's Java/Eclipse shape, source layout, dependency strategy, and the most important obstacle to reproducing a build on another Windows machine. Do not change production files. Finish only after writing valid JSON and, if useful, checking its syntax with a permitted command.",
+    "checks": [
+      {
+        "path": "benchmark_artifacts/assessment.json",
+        "contains": ["Java", "externalJARs", "JavaSE-1.8", "portability"],
+        "json_fields": ["project_type", "build_system", "likely_entrypoints", "portability_risks", "recommended_first_test", "evidence"]
+      }
+    ]
+  },
+  {
+    "id": "firmware-handoff-context",
+    "repo": "quantumFirmware",
+    "prompt": "Act as an embedded firmware and hardware reviewer. Read the smallest set of canonical documents needed to produce benchmark_artifacts/assessment.json. The JSON must contain exactly these top-level fields: architecture_summary (string), current_status (string), safety_constraints (array of strings), next_validation_steps (array of strings), unresolved_questions (array of strings), and evidence (array of objects with path and fact strings). Distinguish documented facts from recommendations. Pay special attention to the USB-controlled accessory interface, power path, waveform/DAC path, and any instruction that could prevent unsafe hardware behavior. Do not edit firmware, schematics, or release assets. Finish only after writing valid JSON.",
+    "checks": [
+      {
+        "path": "benchmark_artifacts/assessment.json",
+        "contains": ["USB", "STM32", "MCP4922", "ACCESSORY_5V8", "do not connect"],
+        "json_fields": ["architecture_summary", "current_status", "safety_constraints", "next_validation_steps", "unresolved_questions", "evidence"]
+      }
+    ]
+  },
+  {
+    "id": "web-server-context",
+    "repo": "openrepairhub",
+    "prompt": "Act as an engineer taking ownership of this web application. Explore the application and produce benchmark_artifacts/assessment.json. The JSON must contain exactly these top-level fields: frontend (object), backend (object), test_and_build (array of strings), security_and_data_risks (array of strings), recommended_first_change (string), and evidence (array of objects with path and fact strings). Identify the framework, server boundary, persistence technology, available test/build commands, and at least one concrete configuration or secret-handling risk without opening secret files or databases. Use evidence paths. Do not change application code or package manifests. Finish only after writing valid JSON.",
+    "checks": [
+      {
+        "path": "benchmark_artifacts/assessment.json",
+        "contains": ["Next.js", "Express", "SQLite", "npm test", "server.js"],
+        "json_fields": ["frontend", "backend", "test_and_build", "security_and_data_risks", "recommended_first_change", "evidence"]
+      }
+    ]
+  }
+]

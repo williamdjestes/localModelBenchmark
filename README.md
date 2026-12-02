@@ -1,46 +1,66 @@
-# Ollama Benchmark
+# Local Model Benchmark
 
-A testing suite for your local Ollama models. Just open the HTML file in your browser.
+This benchmark evaluates how a local model works inside realistic project context. It is not intended to replace standardized model benchmarks or produce a universal capability score.
 
-## What it does
+The runner connects to the OpenAI-compatible API exposed by LM Studio, gives the model a disposable copy of a repository, and lets it request bounded directory listings, read relevant text files, write an evidence-based assessment, and run a small allowlist of test/build commands. Each model starts from a fresh copy. Results include elapsed time, token usage when LM Studio reports it, tool turns, changed files, and rubric checks.
 
-Tests your models against 16 relatively simple problems - 12 coding/algorithms problems and 4 agentic reasoning tasks.
+## Setup
 
-The coding tests cover: FizzBuzz, binary search, linked lists, React hooks, SQL, etc. The agentic tests check if the model can think through problems multi-step, handle error cases, do system design, that kind of thing.
+1. Start the LM Studio local server on `http://localhost:1234` and load one of the models you want to test.
+2. From this directory, list the model IDs visible to LM Studio:
 
-Each test has a few validation checks (mostly regex patterns looking for key concepts), and you get back a pass/partial/fail score.
-
-## Getting started
-
-You need Ollama running locally:
+```text
+python benchmark.py models
 ```
-ollama serve
+
+3. Create the disposable project copies:
+
+```text
+python benchmark.py prepare
 ```
-(Or start the desktop UI)
 
-Then just open `ollama_model_benchmark.html` in your browser.
+The default source locations are sibling directories: `../stellarLasers`, `../QuantumFirmware`, and `../openrepairhub`. Override a source if needed with `--source name=path`.
 
-Add one or more models you want to test. You can type in a model name, or click "Fetch from Ollama" to see what you have installed. Then pick which tests to run (or just run them all), and hit the benchmark button.
+## Run
 
-Results show up in real-time as tests complete. You'll get a summary at the top showing overall success rate, best performer, and metrics like response time and tokens per second.
+Use the exact model ID shown by LM Studio. Run one model at a time for the clearest comparison:
 
-## The tests
+```text
+python benchmark.py run --model "model-id-from-lm-studio"
+```
 
-**Coding fundamentals:** FizzBuzz, reverse array, anagram check, reverse linked list, debounce, binary search, merge sorted arrays, SQL query, React hook, closure bug fix, Promise.all, LRU cache.
+Run only one task while tuning a model:
 
-**Agentic reasoning:** Multi-step task execution (find top 3 frequent elements while showing all your reasoning), error handling (building an API client that retries with exponential backoff), system design (designing a real-time leaderboard at scale), analysis before code (implementing a TTL cache with analysis of data structures and trade-offs).
+```text
+python benchmark.py run --model "model-id-from-lm-studio" --task web-server-context
+```
 
-<img width="1168" height="704" alt="image" src="https://github.com/user-attachments/assets/dabe3e8f-1c22-4e28-b0a3-fd9d1c195c27" />
+The included tasks are:
 
-## How it scores
+- `java-maintenance-context` against `stellarLasers`
+- `firmware-handoff-context` against `QuantumFirmware`
+- `web-server-context` against `openrepairhub`
 
-Each test has 3-4 regex checks that look for required concepts. All checks need to pass for a PASS. If some pass it's PARTIAL, if none pass it's FAIL.
+To compare several models in one invocation, repeat `--model`. LM Studio must be able to serve each requested ID:
 
-It's not perfect (doesn't actually execute the code) but it's pragmatic and works well for comparing model capabilities.
+```text
+python benchmark.py run --model "qwen-model-id" --model "glm-model-id" --model "inkling-model-id"
+```
 
-<img width="1170" height="612" alt="image" src="https://github.com/user-attachments/assets/177da6ba-32ee-44ee-9be1-ad972fa601ca" />
+Results are written to `benchmark_results/`. The disposable copies are under `benchmark_workspaces/`; both directories are ignored by Git. Preparing or running a task resets only its generated copy, never the original repository.
 
+## Interpreting Results
 
-## License
+Compare models on the same task and settings. Useful signals are:
 
-MIT
+- `rubric.passed`: the model produced the requested evidence artifact and included key facts.
+- `turns_used`: how efficiently it navigated the repository.
+- `elapsed_seconds` and `usage`: local latency and token cost.
+- `changed_files`: whether it respected the instruction to avoid production changes.
+- The saved turn transcripts: whether it gathered evidence or guessed.
+
+The task definitions live in `benchmarks/tasks.json`. They are intentionally small and can be extended with additional project-specific maintenance tasks once you have a repeatable expected artifact or test command.
+
+## Safety Boundaries
+
+The copy step omits `.git`, environment files, local databases, dependency caches, generated build directories, and common binary release assets. The model cannot read or write those files through the runner. Command execution is limited to common test/build and Git inspection commands, with a two-minute timeout.
